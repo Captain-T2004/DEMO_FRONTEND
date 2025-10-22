@@ -1,13 +1,46 @@
 import { useState, useEffect, useRef, useCallback } from "react";
-import { RealtimeClient } from "@openai/realtime-api-beta";
 // @ts-expect-error - External library without type definitions
 import { WavRecorder, WavStreamPlayer } from "./lib/wavtools/index.js";
 import { instructions } from "./conversation_config.js";
 import "./App.css";
 
-const clientRef = { current: null as RealtimeClient | null };
+const wsRef = { current: null as WebSocket | null };
 const wavRecorderRef = { current: null as WavRecorder | null };
 const wavStreamPlayerRef = { current: null as WavStreamPlayer | null };
+
+// Wave visualization component
+function WaveVisualization({ isPlaying }: { isPlaying: boolean }) {
+  const [bars, setBars] = useState<number[]>(Array(20).fill(20));
+
+  useEffect(() => {
+    if (!isPlaying) {
+      // Reset to minimal height when not playing
+      setBars(Array(20).fill(20));
+      return;
+    }
+
+    // Animate bars when AI is speaking
+    const interval = setInterval(() => {
+      setBars(prev => prev.map(() =>
+        Math.random() * 80 + 20 // Random height between 20-100
+      ));
+    }, 80); // Faster updates for smoother animation
+
+    return () => clearInterval(interval);
+  }, [isPlaying]);
+
+  return (
+    <div className="wave-container">
+      {bars.map((height, i) => (
+        <div
+          key={i}
+          className="wave-bar"
+          style={{ height: `${height}px` }}
+        />
+      ))}
+    </div>
+  );
+}
 
 export function App() {
   const params = new URLSearchParams(window.location.search);
@@ -15,27 +48,26 @@ export function App() {
   const [connectionStatus, setConnectionStatus] = useState<
     "disconnected" | "connecting" | "connected"
   >("disconnected");
+  const [isAISpeaking, setIsAISpeaking] = useState(false);
 
-  if (!clientRef.current) {
-    clientRef.current = new RealtimeClient({
-      url: RELAY_SERVER_URL || undefined,
-    });
-  }
   if (!wavRecorderRef.current) {
-    wavRecorderRef.current = new WavRecorder({ sampleRate: 24000 });
+    wavRecorderRef.current = new WavRecorder({ sampleRate: 16000 }); // Gemini uses 16kHz input
   }
   if (!wavStreamPlayerRef.current) {
-    wavStreamPlayerRef.current = new WavStreamPlayer({ sampleRate: 24000 });
+    wavStreamPlayerRef.current = new WavStreamPlayer({ sampleRate: 24000 }); // Gemini uses 24kHz output
   }
+
   const isConnectedRef = useRef(false);
+  const audioMonitorIntervalRef = useRef<number | null>(null);
+
   const connectConversation = useCallback(async () => {
     if (isConnectedRef.current) return;
     isConnectedRef.current = true;
     setConnectionStatus("connecting");
-    const client = clientRef.current;
+
     const wavRecorder = wavRecorderRef.current;
     const wavStreamPlayer = wavStreamPlayerRef.current;
-    if (!client || !wavRecorder || !wavStreamPlayer) return;
+    if (!wavRecorder || !wavStreamPlayer || !RELAY_SERVER_URL) return;
 
     try {
       // Connect to microphone
@@ -44,48 +76,160 @@ export function App() {
       // Connect to audio output
       await wavStreamPlayer.connect();
 
-      // Connect to realtime API
-      await client.connect();
+      // Start monitoring audio playback for wave visualization
+      audioMonitorIntervalRef.current = window.setInterval(() => {
+        try {
+          const frequencies = wavStreamPlayer.getFrequencies('voice');
+          // Check if there's actual audio playing (not just silence)
+          const audioLevel = frequencies.values.reduce((sum, val) => sum + val, 0) / frequencies.values.length;
+          setIsAISpeaking(audioLevel > 0.01); // Threshold for detecting audio
+        } catch (e) {
+          // Ignore errors when not playing
+        }
+      }, 50); // Check every 50ms for smooth animation
 
-      setConnectionStatus("connected");
+      // Connect to relay server WebSocket
+      const ws = new WebSocket(RELAY_SERVER_URL);
+      wsRef.current = ws;
 
-      client.on("error", (event: any) => {
-        console.error(event);
+      ws.onopen = () => {
+        console.log("Connected to relay server");
+        setConnectionStatus("connected");
+
+        // Send setup message for Gemini with instructions
+        ws.send(JSON.stringify({
+          setup: {
+            model: "gemini-2.5-flash-native-audio-preview-09-2025",
+            generation_config: {
+              response_modalities: ["AUDIO"],
+              speech_config: {
+                voice_config: {
+                  prebuilt_voice_config: {
+                    voice_name: "Aoede"
+                  }
+                }
+              }
+            },
+            system_instruction: {
+              parts: [{ text: instructions }]
+            }
+          }
+        }));
+
+        // Start recording audio
+        wavRecorder.record((data: { mono: ArrayBuffer; raw: ArrayBuffer }) => {
+          if (ws.readyState === WebSocket.OPEN) {
+            // Check if we have audio data
+            if (!data.mono || data.mono.byteLength === 0) {
+              console.log("Received empty audio chunk, skipping");
+              return;
+            }
+
+            // The mono buffer is Int16Array in an ArrayBuffer
+            const int16Array = new Int16Array(data.mono);
+            console.log(`Captured audio: ${int16Array.length} samples`);
+
+            // Convert to base64 for Gemini
+            const uint8Array = new Uint8Array(data.mono);
+            const base64Audio = btoa(String.fromCharCode.apply(null, Array.from(uint8Array)));
+
+            console.log(`Sending ${base64Audio.length} bytes of base64 audio`);
+
+            ws.send(JSON.stringify({
+              realtime_input: {
+                media_chunks: [{
+                  mime_type: "audio/pcm;rate=16000",
+                  data: base64Audio
+                }]
+              }
+            }));
+          }
+        }, 8192);
+      };
+
+      ws.onmessage = async (event) => {
+        try {
+          // Check if event.data exists
+          if (!event.data) {
+            console.log("Received empty message");
+            return;
+          }
+
+          console.log("Raw message received, type:", typeof event.data, "value:", event.data);
+
+          // Handle both text and binary messages
+          let message;
+          if (event.data instanceof Blob) {
+            const text = await event.data.text();
+            if (!text || text.trim() === '') {
+              console.log("Empty blob message");
+              return;
+            }
+            message = JSON.parse(text);
+          } else if (typeof event.data === 'string') {
+            if (event.data.trim() === '') {
+              console.log("Empty string message");
+              return;
+            }
+            message = JSON.parse(event.data);
+          } else {
+            console.log("Unknown message type:", typeof event.data, event.data);
+            return;
+          }
+
+          console.log("Parsed message:", message);
+
+          // Handle audio output from Gemini
+          if (message.serverContent?.modelTurn?.parts) {
+            console.log("Processing audio from serverContent");
+
+            for (const part of message.serverContent.modelTurn.parts) {
+              if (part.inlineData?.mimeType?.includes("audio") && part.inlineData?.data) {
+                // Decode base64 audio and play it
+                const audioData = atob(part.inlineData.data);
+                const audioArray = new Uint8Array(audioData.length);
+                for (let i = 0; i < audioData.length; i++) {
+                  audioArray[i] = audioData.charCodeAt(i);
+                }
+                const pcm16 = new Int16Array(audioArray.buffer);
+                wavStreamPlayer.add16BitPCM(pcm16, message.serverContent.modelTurn.id || "audio");
+                // Wave animation is now handled by the audio monitor interval
+              }
+            }
+          }
+
+          // Handle setup acknowledgment
+          if (message.setupComplete) {
+            console.log("Setup complete:", message);
+          }
+
+          // Handle other message types
+          if (message.toolCall) {
+            console.log("Tool call:", message.toolCall);
+          }
+
+        } catch (error) {
+          console.error("Error processing message:", error, "Raw data:", event.data);
+        }
+      };
+
+      ws.onerror = (error) => {
+        console.error("WebSocket error:", error);
         setConnectionStatus("disconnected");
-      });
+      };
 
-      client.on("disconnected", () => {
+      ws.onclose = () => {
+        console.log("WebSocket connection closed");
         setConnectionStatus("disconnected");
-      });
+        isConnectedRef.current = false;
+      };
 
-      client.sendUserMessageContent([
-        {
-          type: `input_text`,
-          text: `Hello!`,
-        },
-      ]);
-
-      // Always use VAD mode
-      client.updateSession({
-        turn_detection: { type: "server_vad" },
-      });
-
-      // Check if we're already recording before trying to pause
-      if (wavRecorder.recording) {
-        await wavRecorder.pause();
-      }
-
-      // Check if we're already paused before trying to record
-      if (!wavRecorder.recording) {
-        await wavRecorder.record((data: { mono: Float32Array }) =>
-          client.appendInputAudio(data.mono)
-        );
-      }
     } catch (error) {
       console.error("Connection error:", error);
       setConnectionStatus("disconnected");
+      isConnectedRef.current = false;
     }
-  }, []);
+  }, [RELAY_SERVER_URL]);
 
   const errorMessage = !RELAY_SERVER_URL
     ? 'Missing required "wss" parameter in URL'
@@ -99,49 +243,29 @@ export function App() {
       })();
 
   /**
-   * Core RealtimeClient and audio capture setup
-   * Set all of our instructions, tools, events and more
+   * Initialize connection on mount
    */
   useEffect(() => {
     // Only run the effect if there's no error
     if (!errorMessage) {
       connectConversation();
-      const wavStreamPlayer = wavStreamPlayerRef.current;
-      const client = clientRef.current;
-      if (!client || !wavStreamPlayer) return;
-
-      // Set instructions
-      client.updateSession({ instructions: instructions });
-
-      // handle realtime events from client + server for event logging
-      client.on("error", (event: any) => console.error(event));
-      client.on("conversation.interrupted", async () => {
-        const trackSampleOffset = await wavStreamPlayer.interrupt();
-        if (trackSampleOffset?.trackId) {
-          const { trackId, offset } = trackSampleOffset;
-          await client.cancelResponse(trackId, offset);
-        }
-      });
-      client.on("conversation.updated", async ({ item, delta }: any) => {
-        client.conversation.getItems();
-        if (delta?.audio) {
-          wavStreamPlayer.add16BitPCM(delta.audio, item.id);
-        }
-        if (item.status === "completed" && item.formatted.audio?.length) {
-          const wavFile = await WavRecorder.decode(
-            item.formatted.audio,
-            24000,
-            24000
-          );
-          item.formatted.file = wavFile;
-        }
-      });
 
       return () => {
-        client.reset();
+        // Cleanup on unmount
+        const ws = wsRef.current;
+        if (ws) {
+          ws.close();
+        }
+        const wavRecorder = wavRecorderRef.current;
+        if (wavRecorder && wavRecorder.recording) {
+          wavRecorder.pause();
+        }
+        if (audioMonitorIntervalRef.current) {
+          clearInterval(audioMonitorIntervalRef.current);
+        }
       };
     }
-  }, [errorMessage]);
+  }, [errorMessage, connectConversation]);
 
   return (
     <div className="app-container">
@@ -164,6 +288,7 @@ export function App() {
           <div className="status-url">{errorMessage || RELAY_SERVER_URL}</div>
         </div>
       </div>
+      <WaveVisualization isPlaying={isAISpeaking} />
     </div>
   );
 }
